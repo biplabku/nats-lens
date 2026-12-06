@@ -63,6 +63,19 @@ struct FalsePositiveRow {
     violations_count: u32,
 }
 
+/// One row per violation observed during the false-positive window, so FP
+/// rates can be computed per consumer instead of across the whole server.
+#[derive(Debug, serde::Serialize)]
+struct FalsePositiveEventRow {
+    elapsed_secs: u64,
+    stream_name: String,
+    consumer_name: String,
+    violation_type: String,
+    detected_at: String,
+    /// true if the consumer is one this scenario created as correctly configured
+    healthy_under_test: bool,
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -158,10 +171,24 @@ async fn main() -> Result<()> {
         "── Scenario 6: FALSE POSITIVE RATE ({}s healthy operation) ──",
         args.fp_duration
     );
-    let fp = run_false_positive_scenario(&js, &tx, args.fp_duration, args.poll_interval).await?;
-    let total_fp: u32 = fp.iter().map(|r| r.violations_count).sum();
-    info!("  Total false positives in 60s: {}", total_fp);
+    let (fp, fp_events) =
+        run_false_positive_scenario(&js, &tx, args.fp_duration, args.poll_interval).await?;
+    // violations_count is cumulative, so the last row is the total (summing rows overcounts).
+    let total_all: u32 = fp.last().map(|r| r.violations_count).unwrap_or(0);
+    let total_healthy = fp_events.iter().filter(|e| e.healthy_under_test).count();
+    info!(
+        "  Violations over {}s: {} on healthy consumers under test, {} server-wide",
+        args.fp_duration, total_healthy, total_all
+    );
     fp_rows.extend(fp);
+
+    let fp_events_path = format!("{}/false_positive_events.csv", args.out_dir);
+    let mut wtr = csv::Writer::from_path(&fp_events_path)?;
+    for row in &fp_events {
+        wtr.serialize(row)?;
+    }
+    wtr.flush()?;
+    info!("False positive per-consumer events → {fp_events_path}");
 
     // Scenario 7: Overhead measurement
     info!("── Scenario 7: OVERHEAD MEASUREMENT ──");
@@ -637,7 +664,7 @@ async fn run_false_positive_scenario(
     tx: &broadcast::Sender<Violation>,
     duration_secs: u64,
     poll_interval: u64,
-) -> Result<Vec<FalsePositiveRow>> {
+) -> Result<(Vec<FalsePositiveRow>, Vec<FalsePositiveEventRow>)> {
     // Create diverse streams with different configurations
     let configs: &[(u64, i64, &str, u64)] = &[
         // (ack_wait_secs, max_ack_pending, subject, publish_interval_ms)
@@ -744,8 +771,15 @@ async fn run_false_positive_scenario(
     });
 
     // Count violations over the window
+    let mut healthy: Vec<String> = (0..configs.len())
+        .map(|i| format!("fp-consumer-{i}"))
+        .collect();
+    healthy.push("eval-healthy-consumer".to_string());
+
     let mut rx = tx.subscribe();
     let mut rows = Vec::new();
+    let mut events = Vec::new();
+    let mut lagged_total = 0u64;
     let start = Instant::now();
     let mut count = 0u32;
     let mut tick = 0u64;
@@ -755,11 +789,26 @@ async fn run_false_positive_scenario(
         tokio::time::sleep(Duration::from_secs(poll_interval)).await;
         tick += poll_interval;
 
-        // Drain pending violations
+        // Drain pending violations, keeping which consumer each one belongs to
         loop {
             match rx.try_recv() {
-                Ok(_) => count += 1,
+                Ok(v) => {
+                    count += 1;
+                    events.push(FalsePositiveEventRow {
+                        elapsed_secs: tick,
+                        healthy_under_test: healthy.contains(&v.consumer_name),
+                        stream_name: v.stream_name,
+                        consumer_name: v.consumer_name,
+                        violation_type: format!("{:?}", v.violation),
+                        detected_at: v.detected_at.to_rfc3339(),
+                    });
+                }
                 Err(broadcast::error::TryRecvError::Empty) => break,
+                // Dropped messages would silently hide violations; record it.
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    lagged_total += n;
+                    tracing::warn!("FP scenario: broadcast lagged, {n} violations dropped");
+                }
                 Err(_) => break,
             }
         }
@@ -787,7 +836,18 @@ async fn run_false_positive_scenario(
         });
     }
 
-    Ok(rows)
+    // Per-consumer totals, listing healthy consumers even when they have 0
+    for name in &healthy {
+        let n = events.iter().filter(|e| &e.consumer_name == name).count();
+        info!("  FP {name}: {n}");
+    }
+    let other = events.iter().filter(|e| !e.healthy_under_test).count();
+    info!("  Violations on other consumers (not counted as FP): {other}");
+    if lagged_total > 0 {
+        tracing::warn!("  {lagged_total} violations dropped by broadcast lag — FP counts are a lower bound");
+    }
+
+    Ok((rows, events))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

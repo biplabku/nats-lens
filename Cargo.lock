@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "nats-lens"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "nats-lens-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-nats",
