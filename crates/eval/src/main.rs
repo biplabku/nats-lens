@@ -844,7 +844,9 @@ async fn run_false_positive_scenario(
     let other = events.iter().filter(|e| !e.healthy_under_test).count();
     info!("  Violations on other consumers (not counted as FP): {other}");
     if lagged_total > 0 {
-        tracing::warn!("  {lagged_total} violations dropped by broadcast lag — FP counts are a lower bound");
+        tracing::warn!(
+            "  {lagged_total} violations dropped by broadcast lag — FP counts are a lower bound"
+        );
     }
 
     Ok((rows, events))
