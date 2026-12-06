@@ -1,0 +1,2 @@
+api_requests_per_poll,history_bytes,stream_count,consumer_count,poll_interval_secs,poll_cycle_ms
+23,18000,11,5,3,0
